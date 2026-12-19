@@ -6,7 +6,7 @@ let ai: GoogleGenAI | null = null;
 function getAiClient(): GoogleGenAI {
   const apiKey = process.env.API_KEY?.trim();
   if (!apiKey) {
-    throw new Error('Gemini API key is not configured. Set VITE_API_KEY in a local .env file.');
+    throw new Error('Gemini API key is not configured. Set VITE_API_KEY or API_KEY in the build environment, then redeploy.');
   }
   if (!ai) {
     ai = new GoogleGenAI({ apiKey });
@@ -107,18 +107,106 @@ cleanupExpiredCache();
 function parseApiError(error: unknown, context: string): string {
   console.error(`Error ${context}:`, error);
 
-  if (error instanceof Error) {
-    const message = error.message;
-    if (message.startsWith('Gemini API key is not configured.')) {
-      return message;
-    }
-    // Check for specific keywords related to quota/rate limiting
-    if (message.includes('429') || /quota|rate limit|resource exhausted/i.test(message)) {
-      return "API quota exceeded. Please check your Google AI Studio plan and billing details, then try again later.";
+  const errorDetails = typeof error === 'object' && error !== null
+    ? error as Record<string, unknown>
+    : undefined;
+  const nestedError = errorDetails?.error && typeof errorDetails.error === 'object'
+    ? errorDetails.error as Record<string, unknown>
+    : undefined;
+  const nestedMessage = typeof nestedError?.message === 'string' ? nestedError.message : '';
+  let message = error instanceof Error
+    ? error.message
+    : typeof errorDetails?.message === 'string'
+      ? errorDetails.message
+      : typeof error === 'string'
+        ? error
+        : nestedMessage;
+  if ((!message || message === '[object Object]') && nestedMessage) {
+    message = nestedMessage;
+  }
+  let code = errorDetails?.code ?? nestedError?.code;
+  let status = errorDetails?.status ?? nestedError?.status;
+
+  const jsonStart = message.indexOf('{');
+  if (jsonStart !== -1) {
+    try {
+      const payload = JSON.parse(message.slice(jsonStart)) as { error?: { code?: unknown; message?: unknown; status?: unknown } };
+      if (payload.error) {
+        message = typeof payload.error.message === 'string' ? payload.error.message : message;
+        code = payload.error.code ?? code;
+        status = payload.error.status ?? status;
+      }
+    } catch {
+      // Keep the original message when it is not a JSON error payload.
     }
   }
-  // Generic fallback for other errors
-  return `Failed to ${context.replace(/ing$/i, 'e')}. Please check your connection and try again.`;
+
+  const safeMessage = message
+    .replace(/AIza[0-9A-Za-z_-]{20,}/g, '[redacted API key]')
+    .replace(/([?&](?:key|api_key)=)[^&\s]+/gi, '$1[redacted]')
+    .replace(/(x-goog-api-key\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]')
+    .replace(/\s+/g, ' ')
+    .slice(0, 500);
+  const diagnostic = `${safeMessage} ${String(code ?? '')} ${String(status ?? '')}`.toLowerCase();
+  const statusLabel = typeof code === 'number'
+    ? `HTTP ${code}`
+    : typeof status === 'number'
+      ? `HTTP ${status}`
+      : typeof status === 'string'
+        ? status.slice(0, 80)
+        : '';
+
+  if (safeMessage.startsWith('Gemini API key is not configured.')) {
+    return safeMessage;
+  }
+  if (
+    safeMessage.startsWith(`Gemini blocked the response while ${context}`)
+    || safeMessage.startsWith(`Gemini returned no text while ${context}`)
+  ) {
+    return safeMessage;
+  }
+  if (/429|quota|rate limit|resource exhausted/i.test(diagnostic)) {
+    return "API quota exceeded. Please check your Google AI Studio plan and billing details, then try again later.";
+  }
+  if (/401|403|api_key_invalid|invalid api key|api key not valid|permission_denied|unauthenticated/i.test(diagnostic)) {
+    return "Gemini rejected the API key or lacks access. Verify VITE_API_KEY or API_KEY is configured and that the Gemini API is enabled.";
+  }
+  if (/failed to fetch|networkerror|network request failed|fetch failed|enotfound|econn|err_network/i.test(diagnostic)) {
+    return `Could not reach Gemini while ${context}. Check your connection and try again.`;
+  }
+
+  const statusDetail = statusLabel ? ` (${statusLabel})` : '';
+  const messageDetail = safeMessage ? `: ${safeMessage}` : '';
+  return `Gemini request failed while ${context}${statusDetail}${messageDetail}. Please try again.`;
+}
+
+function getResponseText(
+  response: {
+    text?: string;
+    promptFeedback?: { blockReason?: string };
+    candidates?: Array<{ finishReason?: string }>;
+  },
+  context: string,
+): string {
+  const text = response.text?.trim();
+  if (text) {
+    return text;
+  }
+
+  const blockReason = response.promptFeedback?.blockReason;
+  if (blockReason) {
+    throw new Error(`Gemini blocked the response while ${context} (reason: ${blockReason}).`);
+  }
+
+  const finishReason = response.candidates?.[0]?.finishReason;
+  if (finishReason) {
+    const advice = finishReason === 'MAX_TOKENS'
+      ? ' Try a shorter trip or shorter notes.'
+      : ' Try simplifying the request.';
+    throw new Error(`Gemini returned no text while ${context} (finish reason: ${finishReason}).${advice}`);
+  }
+
+  throw new Error(`Gemini returned no text while ${context}.`);
 }
 
 
@@ -319,8 +407,7 @@ Return the data in the specified JSON format.`,
       },
     });
 
-    // FIX: Use optional chaining and a fallback to prevent JSON.parse from failing on an empty string.
-    const data = JSON.parse(response.text?.trim() || '{}');
+    const data = JSON.parse(getResponseText(response, `getting information for ${countryName}`));
     setInCache(cacheKey, data);
     return data;
   } catch (error) {
@@ -356,8 +443,7 @@ Return the data as an array in the specified JSON format. Ensure all fields are 
         responseSchema: travelSuggestionsSchema,
       },
     });
-    // FIX: Use optional chaining and a fallback to prevent JSON.parse from failing on an empty string.
-    const data = JSON.parse(response.text?.trim() || '[]');
+    const data = JSON.parse(getResponseText(response, 'getting travel suggestions'));
     setInCache(cacheKey, data);
     return data;
   } catch (error) {
@@ -390,8 +476,7 @@ Return the data as an array in the specified JSON format. Ensure all fields are 
         responseSchema: travelSuggestionsSchema,
       },
     });
-    // FIX: Use optional chaining and a fallback to prevent JSON.parse from failing on an empty string.
-    const data = JSON.parse(response.text?.trim() || '[]');
+    const data = JSON.parse(getResponseText(response, 'getting off-beat travel suggestions'));
     setInCache(cacheKey, data);
     return data;
   } catch (error) {
@@ -436,8 +521,7 @@ Return a single JSON object matching the provided schema.`;
         responseSchema: travelPlanSchema,
       },
     });
-    // FIX: Use optional chaining and a fallback to prevent JSON.parse from failing on an empty string.
-    const data = JSON.parse(response.text?.trim() || '{}');
+    const data = JSON.parse(getResponseText(response, `creating a travel plan for ${destination}`));
     setInCache(cacheKey, data);
     return data;
   } catch (error) {
@@ -483,8 +567,7 @@ Return a single JSON object matching the provided schema.`;
         responseSchema: travelPlanSchema,
       },
     });
-    // FIX: Use optional chaining and a fallback to prevent JSON.parse from failing on an empty string.
-    const data = JSON.parse(response.text?.trim() || '{}');
+    const data = JSON.parse(getResponseText(response, `creating a comprehensive travel plan for ${destination}`));
     setInCache(cacheKey, data);
     return data;
   } catch (error) {
@@ -535,8 +618,7 @@ Return the complete, updated travel plan as a single JSON object matching the pr
         responseSchema: travelPlanSchema,
       },
     });
-    // FIX: Use optional chaining and a fallback to prevent JSON.parse from failing on an empty string.
-    const data = JSON.parse(response.text?.trim() || '{}');
+    const data = JSON.parse(getResponseText(response, `rebuilding the travel plan for ${destination}`));
     return data;
   } catch (error) {
     throw new Error(parseApiError(error, `rebuilding the travel plan for ${destination}`));
@@ -567,8 +649,7 @@ Return the packing list as an array of categories in the specified JSON format.`
         responseSchema: packingListSchema,
       },
     });
-    // FIX: Use optional chaining and a fallback to prevent JSON.parse from failing on an empty string.
-    const data = JSON.parse(response.text?.trim() || '[]');
+    const data = JSON.parse(getResponseText(response, `generating a packing list for ${destination}`));
     setInCache(cacheKey, data);
     return data;
   } catch (error) {
