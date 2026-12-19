@@ -1,9 +1,18 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import type { DestinationSuggestion, TravelPlan, ItineraryStyle, CostBreakdown, DailyPlan, ItineraryLocation, PackingListCategory, CurrencyInfo } from '../types';
 
-// FIX: Use `process.env.API_KEY` to adhere to the @google/genai SDK guidelines.
-// The value is injected by Vite during the build process (see vite.config.ts).
-const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+let ai: GoogleGenAI | null = null;
+
+function getAiClient(): GoogleGenAI {
+  const apiKey = process.env.API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('Gemini API key is not configured. Set VITE_API_KEY in a local .env file.');
+  }
+  if (!ai) {
+    ai = new GoogleGenAI({ apiKey });
+  }
+  return ai;
+}
 
 // --- Persistent Caching Mechanism ---
 const CACHE_PREFIX = 'shawshank-travel-cache:';
@@ -100,6 +109,9 @@ function parseApiError(error: unknown, context: string): string {
 
   if (error instanceof Error) {
     const message = error.message;
+    if (message.startsWith('Gemini API key is not configured.')) {
+      return message;
+    }
     // Check for specific keywords related to quota/rate limiting
     if (message.includes('429') || /quota|rate limit|resource exhausted/i.test(message)) {
       return "API quota exceeded. Please check your Google AI Studio plan and billing details, then try again later.";
@@ -292,7 +304,7 @@ export async function getDirectCountryInfo(countryName: string): Promise<{ descr
   }
   
   try {
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: "gemini-2.5-flash",
       contents: `You are an expert travel agent. For the country "${countryName}", provide:
 1. A short, compelling description of why it's a good travel destination (2-3 sentences).
@@ -324,7 +336,7 @@ export async function getTravelSuggestions(budget: string, timeOfYear: string, c
   }
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: 'gemini-2.5-flash',
       contents: `You are an expert travel agent. Suggest 5-7 diverse countries for a traveler from India with the following preferences:
 - Budget: ${budget}
@@ -361,7 +373,7 @@ export async function getOffBeatSuggestions(): Promise<DestinationSuggestion[]> 
   }
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: 'gemini-2.5-flash',
       contents: `You are a seasoned traveler who loves finding hidden gems. Suggest 5-7 unique, off-the-beaten-path countries that are great for adventurous travelers from India. Avoid overly common tourist destinations.
 
@@ -416,7 +428,7 @@ The plan should include:
 Return a single JSON object matching the provided schema.`;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: 'gemini-2.5-flash',
       contents: prompt,
       config: {
@@ -463,7 +475,7 @@ The plan must include:
 Return a single JSON object matching the provided schema.`;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: 'gemini-2.5-flash',
       contents: prompt,
       config: {
@@ -515,7 +527,7 @@ CRITICAL: You must preserve the 'userNotes' field on each day's plan. If you mod
 Return the complete, updated travel plan as a single JSON object matching the provided schema. It must include all parts: itinerary, optimizationSuggestions, officialLinks, and cityAccommodationCosts.`;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: 'gemini-2.5-flash',
       contents: prompt,
       config: {
@@ -547,7 +559,7 @@ Be specific and practical.
 Return the packing list as an array of categories in the specified JSON format.`;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await getAiClient().models.generateContent({
       model: 'gemini-2.5-flash',
       contents: prompt,
       config: {

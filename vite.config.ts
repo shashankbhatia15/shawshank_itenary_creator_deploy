@@ -1,12 +1,15 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 import react from '@vitejs/plugin-react'
 
 // https://vitejs.dev/config/
-export default defineConfig({
-  plugins: [react()],
-  // FIX: Define `process.env.API_KEY` to make the environment variable
-  // available in the client-side code, as required by @google/genai SDK guidelines.
-  define: {
-    'process.env.API_KEY': JSON.stringify(process.env.API_KEY),
-  },
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), '')
+  const apiKey = env.VITE_API_KEY || env.API_KEY
+
+  return {
+    plugins: [react()],
+    define: {
+      'process.env.API_KEY': JSON.stringify(apiKey || ''),
+    },
+  }
 })
